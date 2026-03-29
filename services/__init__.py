@@ -1,0 +1,1 @@
+from services.news_processor import NewsProcessor
