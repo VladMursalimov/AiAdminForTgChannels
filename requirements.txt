@@ -1,0 +1,12 @@
+python-telegram-bot==21.0
+telethon==1.34.0
+feedparser==6.0.10
+aiohttp==3.9.5
+aiosqlite==0.20.0
+pydantic==2.7.1
+pydantic-settings==2.3.1
+ollama==0.2.1
+beautifulsoup4==4.12.3
+lxml==5.2.2
+python-dotenv==1.0.1
+schedule==1.2.2
