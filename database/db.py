@@ -32,7 +32,11 @@ class Database:
                     original_id TEXT,
                     title TEXT,
                     content TEXT,
+                    source_link TEXT,
+                    image_url TEXT,
                     summary TEXT,
+                    is_rejected INTEGER DEFAULT 0,
+                    rejection_reason TEXT,
                     is_published INTEGER DEFAULT 0,
                     published_message_id INTEGER,
                     published_at TIMESTAMP,
@@ -40,6 +44,18 @@ class Database:
                     FOREIGN KEY (source_id) REFERENCES sources(id)
                 )
             """)
+
+            # Добавляем колонку для изображений в уже существующую БД
+            cursor = await db.execute("PRAGMA table_info(news)")
+            columns = [row[1] for row in await cursor.fetchall()]
+            if 'source_link' not in columns:
+                await db.execute("ALTER TABLE news ADD COLUMN source_link TEXT")
+            if 'image_url' not in columns:
+                await db.execute("ALTER TABLE news ADD COLUMN image_url TEXT")
+            if 'is_rejected' not in columns:
+                await db.execute("ALTER TABLE news ADD COLUMN is_rejected INTEGER DEFAULT 0")
+            if 'rejection_reason' not in columns:
+                await db.execute("ALTER TABLE news ADD COLUMN rejection_reason TEXT")
             
             # Таблица опубликованных постов для редактирования
             await db.execute("""
@@ -75,13 +91,33 @@ class Database:
             )
             return await cursor.fetchall()
     
-    async def add_news(self, source_id: int, original_id: str, title: str, content: str) -> int:
+    async def add_news(
+        self,
+        source_id: int,
+        original_id: str,
+        title: str,
+        content: str,
+        source_link: str | None = None,
+        image_url: str | None = None,
+        is_rejected: bool = False,
+        rejection_reason: str | None = None,
+    ) -> int:
         """Добавить новость"""
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
-                """INSERT INTO news (source_id, original_id, title, content) 
-                   VALUES (?, ?, ?, ?)""",
-                (source_id, original_id, title, content)
+                """INSERT INTO news (
+                       source_id, original_id, title, content, source_link, image_url, is_rejected, rejection_reason
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    source_id,
+                    original_id,
+                    title,
+                    content,
+                    source_link,
+                    image_url,
+                    int(is_rejected),
+                    rejection_reason,
+                )
             )
             await db.commit()
             return cursor.lastrowid
@@ -101,7 +137,7 @@ class Database:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 """SELECT * FROM news 
-                   WHERE is_published = 0 AND summary IS NOT NULL
+                   WHERE is_published = 0 AND is_rejected = 0
                    ORDER BY created_at ASC"""
             )
             return await cursor.fetchall()

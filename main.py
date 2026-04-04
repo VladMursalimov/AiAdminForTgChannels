@@ -2,7 +2,7 @@
 """
 Telegram AI Admin Bot - Главный файл запуска
 
-ИИ-администратор для Telegram канала с использованием локальной Ollama.
+ИИ-администратор для Telegram канала с использованием OpenRouter.
 Парсит новости из RSS и Telegram каналов, фильтрует через LLM и публикует релевантный контент.
 """
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 from config.settings import settings
 from database.db import Database
-from llm.ollama_client import OllamaClient
+from llm.openrouter_client import OpenRouterClient
 from bot.bot import TelegramBot
 from services.news_processor import NewsProcessor
 
@@ -22,7 +22,7 @@ class Application:
     
     def __init__(self):
         self.db = Database(settings.database_path)
-        self.ollama = OllamaClient()
+        self.llm = OpenRouterClient()
         self.bot = None
         self.processor = None
         self.running = True
@@ -35,21 +35,20 @@ class Application:
         await self.db.init()
         print("✅ База данных готова")
         
-        # Проверка подключения к Ollama
+        # Проверка подключения к OpenRouter
         try:
-            # Пробуем сделать простой запрос для проверки
-            self.ollama.client.list()
-            print(f"✅ Ollama подключена (модель: {settings.ollama_model})")
+            self.llm.client.list()
+            print(f"✅ OpenRouter подключен (модель: {settings.openrouter_model})")
         except Exception as e:
-            print(f"⚠️ Warning: Ollama может быть недоступна: {e}")
+            print(f"⚠️ Warning: OpenRouter может быть недоступен: {e}")
         
         # Создание бота
-        self.bot = TelegramBot(self.db, self.ollama)
+        self.bot = TelegramBot(self.db, self.llm)
         await self.bot.setup()
         print("✅ Telegram бот готов")
         
         # Создание процессора новостей
-        self.processor = NewsProcessor(self.db, self.ollama, self.bot.bot)
+        self.processor = NewsProcessor(self.db, self.llm, self.bot.bot)
         print("✅ Процессор новостей готов")
         
         print("\n✨ Приложение готово к работе!\n")
@@ -84,26 +83,13 @@ class Application:
         self.setup_signal_handlers()
         
         await self.initialize()
+        await self.bot.start_polling()
         
-        # Запускаем бота и планировщик параллельно
-        bot_task = asyncio.create_task(self.bot.application.run_polling(
-            allowed_updates=['message'],
-            drop_pending_updates=True
-        ))
-        
-        scheduler_task = asyncio.create_task(self.run_scheduler())
-        
-        # Ждём завершения (по сигналу остановки)
-        done, pending = await asyncio.wait(
-            [bot_task, scheduler_task],
-            return_when=asyncio.FIRST_COMPLETED
-        )
-        
-        # Отмена оставшихся задач
-        for task in pending:
-            task.cancel()
-        
-        print("👋 Приложение остановлено")
+        try:
+            await self.run_scheduler()
+        finally:
+            await self.bot.stop_polling()
+            print("👋 Приложение остановлено")
 
 
 async def main():

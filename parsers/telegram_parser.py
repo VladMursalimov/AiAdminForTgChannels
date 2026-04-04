@@ -1,6 +1,7 @@
 from telethon import TelegramClient
 from telethon.tl.types import Message
 from config.settings import settings
+from pathlib import Path
 
 
 class TelegramChannelParser:
@@ -13,6 +14,18 @@ class TelegramChannelParser:
             settings.telegram_api_id,
             settings.telegram_api_hash
         )
+
+    async def _download_image(self, message: Message) -> str | None:
+        """Сохраняет фото из Telegram поста локально и возвращает путь"""
+        if not message.photo:
+            return None
+
+        image_dir = Path('data/images')
+        image_dir.mkdir(parents=True, exist_ok=True)
+        image_path = image_dir / f"{self.channel_username}_{message.id}.jpg"
+
+        downloaded_path = await self.client.download_media(message.photo, file=str(image_path))
+        return downloaded_path
     
     async def fetch(self, limit: int = 10) -> list[dict]:
         """
@@ -33,13 +46,15 @@ class TelegramChannelParser:
                 self.channel_username,
                 limit=limit
             ):
-                if message.text and not message.media:
+                if message.text:
+                    image_url = await self._download_image(message)
                     item = {
                         'title': message.text[:50] + '...' if len(message.text) > 50 else message.text,
                         'content': message.text,
                         'link': f"https://t.me/{self.channel_username}/{message.id}",
                         'published': message.date.isoformat(),
-                        'original_id': str(message.id)
+                        'original_id': str(message.id),
+                        'image_url': image_url
                     }
                     news_items.append(item)
             

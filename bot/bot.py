@@ -1,17 +1,20 @@
+import asyncio
+
 from telegram import Update, Bot
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from config.settings import settings
 from database.db import Database
-from llm.ollama_client import OllamaClient
+from llm.openrouter_client import OpenRouterClient
 from prompts import TOPIC_PROMPT, STYLE_PROMPT, CORRECTION_PROMPT
 
 
 class TelegramBot:
     """Telegram бот для управления каналом"""
     
-    def __init__(self, db: Database, ollama: OllamaClient):
+    def __init__(self, db: Database, llm: OpenRouterClient):
         self.db = db
-        self.ollama = ollama
+        self.llm = llm
         self.bot = Bot(token=settings.telegram_bot_token)
         self.application = None
     
@@ -52,7 +55,7 @@ class TelegramBot:
         await update.message.reply_text("🔄 Запуск проверки источников...")
         # Логика проверки будет вызываться из основного цикла
         from services.news_processor import NewsProcessor
-        processor = NewsProcessor(self.db, self.ollama, self.bot)
+        processor = NewsProcessor(self.db, self.llm, self.bot)
         count = await processor.process_all_sources()
         await update.message.reply_text(f"✅ Обработка завершена. Найдено и обработано новостей: {count}")
     
@@ -85,7 +88,7 @@ class TelegramBot:
                     await update.message.reply_text("❌ Не удалось получить содержимое поста")
                     return
             
-            corrected_content = self.ollama.check_and_fix_post(
+            corrected_content = self.llm.check_and_fix_post(
                 original_content,
                 f"{correction_request}. {CORRECTION_PROMPT}"
             )
@@ -119,7 +122,7 @@ class TelegramBot:
             f"📊 Статус системы\n\n"
             f"Активных источников: {len(sources)}\n"
             f"Ожидают публикации: {len(unpublished)}\n"
-            f"Модель Ollama: {settings.ollama_model}\n"
+            f"Модель OpenRouter: {settings.openrouter_model}\n"
             f"Целевой канал: {settings.target_channel_id}"
         )
         await update.message.reply_text(status)
@@ -134,6 +137,45 @@ class TelegramBot:
         self.application.add_handler(CommandHandler("check", self.check_command))
         self.application.add_handler(CommandHandler("edit", self.edit_command))
         self.application.add_handler(CommandHandler("status", self.status_command))
+
+    async def start_polling(self):
+        """Асинхронный запуск polling внутри уже работающего event loop"""
+        if self.application is None:
+            await self.setup()
+
+        last_error = None
+        for attempt in range(1, 6):
+            try:
+                await self.application.initialize()
+                await self.application.start()
+                await self.application.updater.start_polling(
+                    allowed_updates=Update.ALL_TYPES,
+                    drop_pending_updates=True
+                )
+                return
+            except (TimedOut, NetworkError) as exc:
+                last_error = exc
+                print(f"⚠️ Ошибка запуска Telegram polling (попытка {attempt}/5): {exc}")
+                if attempt == 5:
+                    break
+                await self.stop_polling()
+                await self.setup()
+                await asyncio.sleep(min(attempt * 3, 15))
+
+        raise last_error
+
+    async def stop_polling(self):
+        """Корректная остановка polling и освобождение ресурсов"""
+        if self.application is None:
+            return
+
+        if self.application.updater and self.application.updater.running:
+            await self.application.updater.stop()
+
+        if self.application.running:
+            await self.application.stop()
+
+        await self.application.shutdown()
     
     async def run(self):
         """Запуск бота"""
