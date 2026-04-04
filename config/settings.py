@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     openrouter_app_name: str = Field(default="AiAdminForTgChannels", description="Название приложения для OpenRouter")
     openrouter_timeout_seconds: int = Field(default=90, description="Таймаут запросов к OpenRouter")
 
+    # Локальная Ollama для тестов
+    use_local_ollama: bool = Field(default=False, description="Использовать локальную Ollama вместо OpenRouter")
+    ollama_host: str = Field(default="http://localhost:11434", description="Адрес Ollama")
+
     # Совместимость со старыми именами переменных
     ollama_model: str = Field(default="openai/gpt-4o-mini", validation_alias="OLLAMA_MODEL", description="Legacy alias")
     

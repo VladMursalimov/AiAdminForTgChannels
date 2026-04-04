@@ -1,33 +1,64 @@
 import json
+import time
 from typing import Any
 
 import requests
 
+from config.bot_profile import BotProfile
 from config.settings import settings
+
+
+class RetryableAPIError(Exception):
+    """Временная ошибка API (429, 5xx, timeout) — можно повторить позже."""
+    pass
 
 
 class OpenRouterClient:
     """Клиент для работы с OpenRouter."""
 
-    def __init__(self):
-        self.base_url = settings.openrouter_base_url.rstrip("/")
-        self.api_key = settings.openrouter_api_key
-        self.model = settings.openrouter_model
-        self.timeout = settings.openrouter_timeout_seconds
+    def __init__(self, config: BotProfile | Any | None = None):
+        self.config = config or settings
+        self.timeout = self._get_config_value("openrouter_timeout_seconds") or settings.openrouter_timeout_seconds
         self.client = self
 
-    def _build_headers(self) -> dict[str, str]:
-        if not self.api_key:
-            raise ValueError("Не задан OPENROUTER_API_KEY")
+        # Если включена локальная Ollama — подключаемся к ней
+        if settings.use_local_ollama:
+            self.base_url = settings.ollama_host.rstrip("/") + "/v1"
+            self.api_key = "ollama"  # Ollama принимает любой ключ
+            self.model = settings.ollama_model
+            print(f"🔧 Используется локальная Ollama: {self.base_url} (модель: {self.model})")
+        else:
+            self.base_url = (self._get_config_value("openrouter_base_url") or settings.openrouter_base_url).rstrip("/")
+            self.api_key = self._get_config_value("openrouter_api_key") or settings.openrouter_api_key
+            self.model = self._get_config_value("openrouter_model") or settings.openrouter_model
 
+    def _get_config_value(self, attribute_name: str):
+        if self.config is None:
+            return None
+
+        value = getattr(self.config, attribute_name, None)
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    def _build_headers(self) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        if settings.openrouter_site_url:
-            headers["HTTP-Referer"] = settings.openrouter_site_url
-        if settings.openrouter_app_name:
-            headers["X-OpenRouter-Title"] = settings.openrouter_app_name
+        if not settings.use_local_ollama:
+            if not self.api_key:
+                raise ValueError("Не задан OPENROUTER_API_KEY")
+            headers["Authorization"] = f"Bearer {self.api_key}"
+            site_url = self._get_config_value("openrouter_site_url") or settings.openrouter_site_url
+            app_name = self._get_config_value("openrouter_app_name") or settings.openrouter_app_name
+            if site_url:
+                headers["HTTP-Referer"] = site_url
+            if app_name:
+                headers["X-OpenRouter-Title"] = app_name
+        else:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
     def _extract_content(self, data: dict[str, Any]) -> str:
@@ -49,29 +80,53 @@ class OpenRouterClient:
 
         raise ValueError("Не удалось извлечь текст ответа OpenRouter")
 
+    MAX_RETRIES = 5
+    RETRY_BACKOFF_BASE = 10  # seconds
+
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        response = requests.request(
-            method=method,
-            url=f"{self.base_url}{path}",
-            headers=self._build_headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
+        last_exc: Exception | None = None
 
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ValueError(f"OpenRouter вернул не-JSON ответ: {response.text[:500]}") from exc
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            try:
+                response = requests.request(
+                    method=method,
+                    url=f"{self.base_url}{path}",
+                    headers=self._build_headers(),
+                    json=payload,
+                    timeout=self.timeout,
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_exc = RetryableAPIError(f"Сетевая ошибка: {exc}")
+                self._backoff(attempt)
+                continue
 
-        if response.ok:
-            return data
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise ValueError(f"OpenRouter вернул не-JSON ответ: {response.text[:500]}") from exc
 
-        error = data.get("error") if isinstance(data, dict) else None
-        if isinstance(error, dict):
-            message = error.get("message") or str(error)
-        else:
-            message = str(error or data)
-        raise ValueError(f"OpenRouter API error {response.status_code}: {message}")
+            if response.ok:
+                return data
+
+            error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict):
+                message = error.get("message") or str(error)
+            else:
+                message = str(error or data)
+
+            if response.status_code in (429, 502, 503, 504):
+                last_exc = RetryableAPIError(f"OpenRouter API error {response.status_code}: {message}")
+                self._backoff(attempt)
+                continue
+
+            raise ValueError(f"OpenRouter API error {response.status_code}: {message}")
+
+        raise last_exc  # type: ignore[misc]
+
+    def _backoff(self, attempt: int) -> None:
+        delay = self.RETRY_BACKOFF_BASE * attempt
+        print(f"⏳ OpenRouter retry {attempt}/{self.MAX_RETRIES}, ожидание {delay}с...")
+        time.sleep(delay)
 
     def _chat_completion(self, prompt: str, response_format: dict[str, Any] | None = None) -> str:
         payload: dict[str, Any] = {
@@ -90,44 +145,71 @@ class OpenRouterClient:
         data = self._request("POST", "/chat/completions", payload)
         return self._extract_content(data)
 
-    def list(self) -> dict[str, Any]:
+    def check_connection(self) -> dict[str, Any]:
         """Совместимый метод проверки доступности API."""
         return self._request("GET", "/models")
 
     def filter_content(self, content: str, topic_prompt: str) -> tuple[bool, str]:
         """
-        Фильтрация контента по теме
+        Фильтрация контента по теме (одна новость).
 
         Returns:
             tuple: (подходит ли контент, причина решения)
         """
-        prompt = f"""
-Ты - фильтр новостей для Telegram канала.
+        results = self.filter_content_batch([content], topic_prompt)
+        return results[0]
+
+    def filter_content_batch(
+        self, items: list[str], topic_prompt: str
+    ) -> list[tuple[bool, str]]:
+        """
+        Пакетная фильтрация нескольких новостей одним запросом к LLM.
+
+        Args:
+            items: список текстов новостей
+            topic_prompt: описание темы канала
+
+        Returns:
+            list[tuple[bool, str]]: для каждой новости (подходит, причина)
+        """
+        if not items:
+            return []
+
+        numbered = "\n\n".join(
+            f"--- НОВОСТЬ #{i+1} ---\n{text}" for i, text in enumerate(items)
+        )
+
+        prompt = f"""Ты - фильтр новостей для Telegram канала.
 
 ТЕМА КАНАЛА:
 {topic_prompt}
 
-НОВОСТЬ ДЛЯ АНАЛИЗА:
-{content}
+НОВОСТИ ДЛЯ АНАЛИЗА ({len(items)} шт.):
+{numbered}
 
-Задача: Определи, соответствует ли новость теме канала.
-Ответь в формате JSON:
-{{
-    "relevant": true/false,
-    "reason": "краткое объяснение решения"
-}}
+Задача: Определи для КАЖДОЙ новости, соответствует ли она теме канала.
+Ответь в формате JSON-массива, по одному объекту на новость, в том же порядке:
+[
+  {{"id": 1, "relevant": true, "reason": "краткое объяснение"}},
+  {{"id": 2, "relevant": false, "reason": "краткое объяснение"}}
+]
 
-Отвечай ТОЛЬКО JSON без дополнительного текста.
+Отвечай ТОЛЬКО JSON-массивом без дополнительного текста.
 """
         try:
             response = self._chat_completion(prompt)
-            return self._parse_filter_response(response)
+            return self._parse_batch_filter_response(response, len(items))
+        except RetryableAPIError as exc:
+            print(f"Ошибка пакетной фильтрации (временная): {exc}")
+            raise
         except Exception as exc:
-            print(f"Ошибка фильтрации: {exc}")
-            return False, "Ошибка при анализе"
+            print(f"Ошибка пакетной фильтрации: {exc}")
+            return [(False, "Ошибка при анализе")] * len(items)
 
-    def _parse_filter_response(self, response: str) -> tuple[bool, str]:
-        """Парсинг ответа фильтра."""
+    def _parse_batch_filter_response(
+        self, response: str, expected_count: int
+    ) -> list[tuple[bool, str]]:
+        """Парсинг ответа пакетного фильтра."""
         try:
             response = response.strip()
             if response.startswith("```"):
@@ -137,9 +219,20 @@ class OpenRouterClient:
             response = response.strip()
 
             data = json.loads(response)
-            return data.get("relevant", False), data.get("reason", "")
+            if not isinstance(data, list):
+                data = [data]
+
+            results: list[tuple[bool, str]] = []
+            for i in range(expected_count):
+                if i < len(data) and isinstance(data[i], dict):
+                    results.append(
+                        (data[i].get("relevant", False), data[i].get("reason", ""))
+                    )
+                else:
+                    results.append((False, "Нет ответа от LLM"))
+            return results
         except Exception:
-            return False, "Не удалось распарсить ответ"
+            return [(False, "Не удалось распарсить ответ")] * expected_count
 
     def generate_summary(self, content: str, style_prompt: str = "") -> str:
         """

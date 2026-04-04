@@ -1,3 +1,4 @@
+import asyncio
 import feedparser
 from datetime import datetime
 from bs4 import BeautifulSoup
@@ -47,7 +48,7 @@ class RSSParser:
             list: список новостей с полями title, content, link, published
         """
         try:
-            feed = feedparser.parse(self.url)
+            feed = await asyncio.get_event_loop().run_in_executor(None, feedparser.parse, self.url)
             news_items = []
             
             for entry in feed.entries:

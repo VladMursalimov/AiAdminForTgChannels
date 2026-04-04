@@ -3,19 +3,20 @@ import asyncio
 from telegram import Update, Bot
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-from config.settings import settings
+
+from config.bot_profile import BotProfile
 from database.db import Database
 from llm.openrouter_client import OpenRouterClient
-from prompts import TOPIC_PROMPT, STYLE_PROMPT, CORRECTION_PROMPT
 
 
 class TelegramBot:
     """Telegram бот для управления каналом"""
     
-    def __init__(self, db: Database, llm: OpenRouterClient):
+    def __init__(self, db: Database, llm: OpenRouterClient, profile: BotProfile):
         self.db = db
         self.llm = llm
-        self.bot = Bot(token=settings.telegram_bot_token)
+        self.profile = profile
+        self.bot = Bot(token=self.profile.telegram_bot_token)
         self.application = None
     
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -45,7 +46,7 @@ class TelegramBot:
             return
         
         try:
-            source_id = await self.db.add_source(name, url, source_type)
+            source_id = await self.db.add_source(self.profile.id, name, url, source_type)
             await update.message.reply_text(f"✅ Источник '{name}' добавлен (ID: {source_id})")
         except Exception as e:
             await update.message.reply_text(f"❌ Ошибка: {e}")
@@ -55,7 +56,7 @@ class TelegramBot:
         await update.message.reply_text("🔄 Запуск проверки источников...")
         # Логика проверки будет вызываться из основного цикла
         from services.news_processor import NewsProcessor
-        processor = NewsProcessor(self.db, self.llm, self.bot)
+        processor = NewsProcessor(self.db, self.llm, self.profile, self.bot)
         count = await processor.process_all_sources()
         await update.message.reply_text(f"✅ Обработка завершена. Найдено и обработано новостей: {count}")
     
@@ -72,7 +73,7 @@ class TelegramBot:
             correction_request = ' '.join(context.args[1:])
             
             # Получаем пост из БД
-            post = await self.db.get_published_post(message_id)
+            post = await self.db.get_published_post(self.profile.id, message_id)
             if not post:
                 await update.message.reply_text("❌ Пост не найден в базе")
                 return
@@ -82,7 +83,7 @@ class TelegramBot:
             if not original_content:
                 # Если контента нет в БД, пробуем получить из Telegram
                 try:
-                    msg = await self.bot.get_message(settings.target_channel_id, message_id)
+                    msg = await self.bot.get_message(self.profile.target_channel_id, message_id)
                     original_content = msg.text
                 except:
                     await update.message.reply_text("❌ Не удалось получить содержимое поста")
@@ -90,19 +91,19 @@ class TelegramBot:
             
             corrected_content = self.llm.check_and_fix_post(
                 original_content,
-                f"{correction_request}. {CORRECTION_PROMPT}"
+                f"{correction_request}. {self.profile.correction_prompt}"
             )
             
             # Редактируем сообщение в Telegram
             try:
                 await self.bot.edit_message_text(
-                    chat_id=settings.target_channel_id,
+                    chat_id=self.profile.target_channel_id,
                     message_id=message_id,
                     text=corrected_content
                 )
                 
                 # Обновляем в БД
-                await self.db.update_published_post(message_id, corrected_content)
+                await self.db.update_published_post(self.profile.id, message_id, corrected_content)
                 
                 await update.message.reply_text("✅ Пост успешно обновлён")
             except Exception as e:
@@ -115,21 +116,22 @@ class TelegramBot:
     
     async def status_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Показать статус системы"""
-        sources = await self.db.get_active_sources()
-        unpublished = await self.db.get_unpublished_news()
+        sources = await self.db.get_active_sources(self.profile.id)
+        unpublished = await self.db.get_unpublished_news(self.profile.id)
         
         status = (
             f"📊 Статус системы\n\n"
+            f"Бот: {self.profile.name}\n"
             f"Активных источников: {len(sources)}\n"
             f"Ожидают публикации: {len(unpublished)}\n"
-            f"Модель OpenRouter: {settings.openrouter_model}\n"
-            f"Целевой канал: {settings.target_channel_id}"
+            f"Модель OpenRouter: {self.profile.openrouter_model}\n"
+            f"Целевой канал: {self.profile.target_channel_id}"
         )
         await update.message.reply_text(status)
     
     async def setup(self):
         """Настройка бота"""
-        self.application = Application.builder().token(settings.telegram_bot_token).build()
+        self.application = Application.builder().token(self.profile.telegram_bot_token).build()
         
         # Добавляем обработчики команд
         self.application.add_handler(CommandHandler("start", self.start_command))

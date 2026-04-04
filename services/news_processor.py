@@ -1,22 +1,26 @@
 import asyncio
 import html
 import re
+
+from config.bot_profile import BotProfile
+from config.settings import settings
 from database.db import Database
 from llm.ollama_client import OllamaClient
+from llm.openrouter_client import RetryableAPIError
 from parsers.rss_parser import RSSParser
 from parsers.telegram_parser import TelegramChannelParser
-from config.settings import settings
-from prompts import TOPIC_PROMPT, STYLE_PROMPT
 
 
 class NewsProcessor:
     """Обработчик новостей"""
 
+    FILTER_BATCH_SIZE = 10  # макс. новостей в одном запросе к LLM
     PHOTO_CAPTION_LIMIT = 1024
     
-    def __init__(self, db: Database, ollama: OllamaClient, bot=None):
+    def __init__(self, db: Database, ollama: OllamaClient, profile: BotProfile, bot=None):
         self.db = db
         self.ollama = ollama
+        self.profile = profile
         self.bot = bot
 
     def _format_link_html(self, label: str, url: str) -> str:
@@ -90,7 +94,7 @@ class NewsProcessor:
 
     async def generate_and_store_summary(self, news_id: int, content: str) -> str:
         """Генерация и сохранение актуального текста поста"""
-        summary = self.ollama.generate_summary(content, STYLE_PROMPT)
+        summary = self.ollama.generate_summary(content, self.profile.style_prompt)
         await self.db.update_news_summary(news_id, summary)
         return summary
 
@@ -111,23 +115,23 @@ class NewsProcessor:
 
             if image_url and len(rendered_summary) <= self.PHOTO_CAPTION_LIMIT:
                 message = await self.bot.send_photo(
-                    chat_id=settings.target_channel_id,
+                    chat_id=self.profile.target_channel_id,
                     photo=image_url,
                     caption=rendered_summary,
                     parse_mode='HTML'
                 )
             else:
                 message = await self.bot.send_message(
-                    chat_id=settings.target_channel_id,
+                    chat_id=self.profile.target_channel_id,
                     text=rendered_summary,
                     parse_mode='HTML'
                 )
 
-            await self.db.mark_as_published(news_id, message.message_id)
-            print(f"📢 Опубликовано: {title[:50]}...")
+            await self.db.mark_as_published(news_id, message.message_id, self.profile.id)
+            print(f"📢 [{self.profile.name}] Опубликовано: {title[:50]}...")
             return True
         except Exception as e:
-            print(f"❌ Ошибка публикации: {e}")
+            print(f"❌ [{self.profile.name}] Ошибка публикации: {e}")
             return False
     
     async def process_all_sources(self) -> int:
@@ -137,7 +141,7 @@ class NewsProcessor:
         Returns:
             int: количество обработанных новостей
         """
-        sources = await self.db.get_active_sources()
+        sources = await self.db.get_active_sources(self.profile.id)
         processed_count = 0
         
         for source in sources:
@@ -152,66 +156,79 @@ class NewsProcessor:
                 news_items = await parser.fetch()
             elif source_type == 'telegram':
                 channel_name = url.replace('https://t.me/', '').replace('@', '')
-                parser = TelegramChannelParser(channel_name)
+                parser = TelegramChannelParser(channel_name, self.profile)
                 news_items = await parser.fetch()
             else:
                 continue
             
-            # Обрабатываем каждую новость
+            # Собираем новые (ещё не обработанные) новости
+            new_items: list[dict] = []
             for item in news_items:
-                # Проверяем, не обрабатывали ли уже эту новость
-                exists = await self.db.check_news_exists(source_id, item['original_id'])
-                if exists:
+                exists = await self.db.check_news_exists(self.profile.id, source_id, item['original_id'])
+                if not exists:
+                    item['_full_content'] = f"{item['title']}\n\n{item['content']}"
+                    new_items.append(item)
+
+            if not new_items:
+                continue
+
+            # Фильтруем пачками
+            for batch_start in range(0, len(new_items), self.FILTER_BATCH_SIZE):
+                batch = new_items[batch_start : batch_start + self.FILTER_BATCH_SIZE]
+                texts = [it['_full_content'] for it in batch]
+
+                try:
+                    results = self.ollama.filter_content_batch(texts, self.profile.topic_prompt)
+                except RetryableAPIError as exc:
+                    print(f"⏳ Пропуск пачки ({len(batch)} шт.) — API временно недоступен: {exc}")
                     continue
-                
-                # Формируем полный текст для анализа
-                full_content = f"{item['title']}\n\n{item['content']}"
-                
-                # Фильтруем через ИИ
-                is_relevant, reason = self.ollama.filter_content(
-                    full_content,
-                    TOPIC_PROMPT
-                )
-                
-                if is_relevant:
-                    print(f"✅ Новость подходит: {item['title'][:50]}...")
-                    print(f"   Причина: {reason}")
 
-                    # Сохраняем в БД
-                    news_id = await self.db.add_news(
-                        source_id,
-                        item['original_id'],
-                        item['title'],
-                        full_content,
-                        item.get('link'),
-                        item.get('image_url'),
-                    )
+                for item, (is_relevant, reason) in zip(batch, results):
+                    full_content = item['_full_content']
 
-                    summary = await self.generate_and_store_summary(news_id, full_content)
+                    if is_relevant:
+                        print(f"✅ Новость подходит: {item['title'][:50]}...")
+                        print(f"   Причина: {reason}")
 
-                    if self.bot:
-                        await self.publish_news_item(
-                            news_id,
+                        news_id = await self.db.add_news(
+                            self.profile.id,
+                            source_id,
+                            item['original_id'],
                             item['title'],
-                            summary,
+                            full_content,
                             item.get('link'),
-                            item.get('image_url')
+                            item.get('image_url'),
                         )
-                    
-                    processed_count += 1
-                else:
-                    print(f"❌ Новость отклонена: {item['title'][:50]}...")
-                    print(f"   Причина: {reason}")
-                    await self.db.add_news(
-                        source_id,
-                        item['original_id'],
-                        item['title'],
-                        full_content,
-                        item.get('link'),
-                        item.get('image_url'),
-                        is_rejected=True,
-                        rejection_reason=reason,
-                    )
+
+                        summary = await self.generate_and_store_summary(news_id, full_content)
+
+                        if self.bot:
+                            await self.publish_news_item(
+                                news_id,
+                                item['title'],
+                                summary,
+                                item.get('link'),
+                                item.get('image_url')
+                            )
+
+                        processed_count += 1
+                    else:
+                        print(f"❌ Новость отклонена: {item['title'][:50]}...")
+                        print(f"   Причина: {reason}")
+                        await self.db.add_news(
+                            self.profile.id,
+                            source_id,
+                            item['original_id'],
+                            item['title'],
+                            full_content,
+                            item.get('link'),
+                            item.get('image_url'),
+                            is_rejected=True,
+                            rejection_reason=reason,
+                        )
+
+                # Пауза между пачками
+                await asyncio.sleep(3)
         
         return processed_count
     
@@ -222,7 +239,7 @@ class NewsProcessor:
         Returns:
             int: количество опубликованных новостей
         """
-        unpublished = await self.db.get_unpublished_news()
+        unpublished = await self.db.get_unpublished_news(self.profile.id)
         published_count = 0
         
         for news in unpublished:
@@ -243,15 +260,15 @@ class NewsProcessor:
     
     async def run_cycle(self):
         """Один цикл обработки и публикации"""
-        print("\n🔄 Начало цикла обработки...")
+        print(f"\n🔄 [{self.profile.name}] Начало цикла обработки...")
         
         # Обработка источников
         processed = await self.process_all_sources()
-        print(f"📥 Обработано новых новостей: {processed}")
+        print(f"📥 [{self.profile.name}] Обработано новых новостей: {processed}")
         
         # Публикация
         if self.bot:
             published = await self.publish_pending_news()
-            print(f"📢 Опубликовано: {published}")
+            print(f"📢 [{self.profile.name}] Опубликовано: {published}")
         
-        print("✅ Цикл завершён\n")
+        print(f"✅ [{self.profile.name}] Цикл завершён\n")
