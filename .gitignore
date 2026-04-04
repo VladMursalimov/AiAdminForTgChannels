@@ -39,6 +39,11 @@ ENV/
 *.swo
 *.tmp
 
+data/
+parser_session.session
+raw_getupdates_capture.json
+.run/
+
 # Logs
 *.log
 

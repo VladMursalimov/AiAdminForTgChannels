@@ -2,19 +2,55 @@
 """
 Telegram AI Admin Bot - Главный файл запуска
 
-ИИ-администратор для Telegram канала с использованием локальной Ollama.
+ИИ-администратор для Telegram канала с использованием OpenRouter.
 Парсит новости из RSS и Telegram каналов, фильтрует через LLM и публикует релевантный контент.
 """
 
 import asyncio
 import signal
-from pathlib import Path
 
+from config.bot_profile import BotProfile
 from config.settings import settings
 from database.db import Database
-from llm.ollama_client import OllamaClient
+from llm.openrouter_client import OpenRouterClient
 from bot.bot import TelegramBot
 from services.news_processor import NewsProcessor
+
+
+class BotRuntime:
+    """Рантайм одного бота внутри общего процесса."""
+
+    def __init__(self, db: Database, profile: BotProfile):
+        self.db = db
+        self.profile = profile
+        self.llm = OpenRouterClient(profile)
+        self.bot = TelegramBot(self.db, self.llm, self.profile)
+        self.processor = NewsProcessor(self.db, self.llm, self.profile, None)
+
+    async def initialize(self):
+        try:
+            self.llm.client.check_connection()
+            backend = "Ollama (локальная)" if settings.use_local_ollama else "OpenRouter"
+            print(f"✅ [{self.profile.name}] {backend} подключен (модель: {self.llm.model})")
+        except Exception as exc:
+            print(f"⚠️ [{self.profile.name}] OpenRouter может быть недоступен: {exc}")
+
+        await self.bot.setup()
+        self.processor.bot = self.bot.bot
+        print(f"✅ [{self.profile.name}] Telegram бот готов")
+
+    async def run_scheduler(self, running_flag_getter):
+        interval_seconds = max(self.profile.check_interval_minutes, 1) * 60
+        while running_flag_getter():
+            try:
+                await self.processor.run_cycle()
+            except Exception as exc:
+                print(f"❌ [{self.profile.name}] Ошибка в цикле обработки: {exc}")
+
+            for _ in range(interval_seconds):
+                if not running_flag_getter():
+                    break
+                await asyncio.sleep(1)
 
 
 class Application:
@@ -22,9 +58,7 @@ class Application:
     
     def __init__(self):
         self.db = Database(settings.database_path)
-        self.ollama = OllamaClient()
-        self.bot = None
-        self.processor = None
+        self.runtimes: list[BotRuntime] = []
         self.running = True
     
     async def initialize(self):
@@ -34,41 +68,16 @@ class Application:
         # Инициализация БД
         await self.db.init()
         print("✅ База данных готова")
-        
-        # Проверка подключения к Ollama
-        try:
-            # Пробуем сделать простой запрос для проверки
-            self.ollama.client.list()
-            print(f"✅ Ollama подключена (модель: {settings.ollama_model})")
-        except Exception as e:
-            print(f"⚠️ Warning: Ollama может быть недоступна: {e}")
-        
-        # Создание бота
-        self.bot = TelegramBot(self.db, self.ollama)
-        await self.bot.setup()
-        print("✅ Telegram бот готов")
-        
-        # Создание процессора новостей
-        self.processor = NewsProcessor(self.db, self.ollama, self.bot.bot)
-        print("✅ Процессор новостей готов")
+
+        profiles = await self.db.get_active_bots()
+        if not profiles:
+            raise RuntimeError("Нет активных ботов в общей базе")
+
+        self.runtimes = [BotRuntime(self.db, profile) for profile in profiles]
+        for runtime in self.runtimes:
+            await runtime.initialize()
         
         print("\n✨ Приложение готово к работе!\n")
-    
-    async def run_scheduler(self):
-        """Планировщик периодических задач"""
-        interval_seconds = settings.check_interval_minutes * 60
-        
-        while self.running:
-            try:
-                await self.processor.run_cycle()
-            except Exception as e:
-                print(f"❌ Ошибка в цикле обработки: {e}")
-            
-            # Ждём следующий интервал
-            for _ in range(interval_seconds):
-                if not self.running:
-                    break
-                await asyncio.sleep(1)
     
     def setup_signal_handlers(self):
         """Настройка обработчиков сигналов"""
@@ -79,31 +88,38 @@ class Application:
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
     
+    async def _staggered_scheduler(self, idx: int, runtime: BotRuntime):
+        """Запуск планировщика бота с задержкой, чтобы не перегружать API."""
+        if idx > 0:
+            delay = idx * 30
+            print(f"⏳ [{runtime.profile.name}] Старт планировщика через {delay}с...")
+            await asyncio.sleep(delay)
+        await runtime.run_scheduler(lambda: self.running)
+
     async def run(self):
         """Запуск приложения"""
         self.setup_signal_handlers()
         
         await self.initialize()
+        for runtime in self.runtimes:
+            await runtime.bot.start_polling()
+
+        scheduler_tasks = [
+            asyncio.create_task(self._staggered_scheduler(idx, runtime))
+            for idx, runtime in enumerate(self.runtimes)
+        ]
         
-        # Запускаем бота и планировщик параллельно
-        bot_task = asyncio.create_task(self.bot.application.run_polling(
-            allowed_updates=['message'],
-            drop_pending_updates=True
-        ))
-        
-        scheduler_task = asyncio.create_task(self.run_scheduler())
-        
-        # Ждём завершения (по сигналу остановки)
-        done, pending = await asyncio.wait(
-            [bot_task, scheduler_task],
-            return_when=asyncio.FIRST_COMPLETED
-        )
-        
-        # Отмена оставшихся задач
-        for task in pending:
-            task.cancel()
-        
-        print("👋 Приложение остановлено")
+        try:
+            while self.running:
+                await asyncio.sleep(1)
+        finally:
+            for task in scheduler_tasks:
+                task.cancel()
+            await asyncio.gather(*scheduler_tasks, return_exceptions=True)
+
+            for runtime in self.runtimes:
+                await runtime.bot.stop_polling()
+            print("👋 Приложение остановлено")
 
 
 async def main():
