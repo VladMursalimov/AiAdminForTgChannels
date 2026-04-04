@@ -53,7 +53,7 @@ def main() -> None:
     add_parser = subparsers.add_parser("add")
     add_parser.add_argument("name")
     add_parser.add_argument("url")
-    add_parser.add_argument("source_type", choices=["rss", "telegram"])
+    add_parser.add_argument("source_type", choices=["rss", "telegram", "telegram_dm"])
 
     args = parser.parse_args()
 

@@ -24,7 +24,7 @@ class TelegramBot:
         await update.message.reply_text(
             "👋 Привет! Я ИИ-администратор вашего Telegram канала.\n\n"
             "Доступные команды:\n"
-            "/add_source <name> <url> <type> - Добавить источник (rss или telegram)\n"
+            "/add_source <name> <url> <type> - Добавить источник (rss, telegram или telegram_dm)\n"
             "/check - Проверить источники на новые новости\n"
             "/edit <message_id> <исправление> - Исправить опубликованный пост\n"
             "/status - Показать статус системы"
@@ -35,14 +35,14 @@ class TelegramBot:
         if len(context.args) < 3:
             await update.message.reply_text(
                 "❌ Использование: /add_source <название> <url> <тип>\n"
-                "Тип: rss или telegram"
+                "Тип: rss, telegram или telegram_dm"
             )
             return
         
         name, url, source_type = context.args[0], context.args[1], context.args[2]
         
-        if source_type not in ['rss', 'telegram']:
-            await update.message.reply_text("❌ Тип должен быть 'rss' или 'telegram'")
+        if source_type not in ['rss', 'telegram', 'telegram_dm']:
+            await update.message.reply_text("❌ Тип должен быть 'rss', 'telegram' или 'telegram_dm'")
             return
         
         try:

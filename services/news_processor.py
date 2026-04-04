@@ -1,6 +1,7 @@
 import asyncio
 import html
 import re
+from pathlib import Path
 
 from config.bot_profile import BotProfile
 from config.settings import settings
@@ -8,7 +9,7 @@ from database.db import Database
 from llm.ollama_client import OllamaClient
 from llm.openrouter_client import RetryableAPIError
 from parsers.rss_parser import RSSParser
-from parsers.telegram_parser import TelegramChannelParser
+from parsers.telegram_parser import TelegramChannelParser, TelegramDMParser
 
 
 class NewsProcessor:
@@ -92,6 +93,25 @@ class NewsProcessor:
 
         return text
 
+    def _is_local_temp_image(self, image_url: str | None) -> bool:
+        if not image_url or image_url.startswith(("http://", "https://")):
+            return False
+
+        image_path = Path(image_url)
+        return image_path.exists() and "temp" in image_path.parts
+
+    async def _cleanup_temp_image(self, news_id: int | None, image_url: str | None) -> None:
+        if not self._is_local_temp_image(image_url):
+            return
+
+        image_path = Path(image_url)
+        try:
+            image_path.unlink(missing_ok=True)
+            if news_id is not None:
+                await self.db.update_news_image_url(news_id, None)
+        except Exception as exc:
+            print(f"⚠️ [{self.profile.name}] Не удалось удалить временное изображение {image_path}: {exc}")
+
     async def generate_and_store_summary(self, news_id: int, content: str) -> str:
         """Генерация и сохранение актуального текста поста"""
         summary = self.ollama.generate_summary(content, self.profile.style_prompt)
@@ -128,6 +148,7 @@ class NewsProcessor:
                 )
 
             await self.db.mark_as_published(news_id, message.message_id, self.profile.id)
+            await self._cleanup_temp_image(news_id, image_url)
             print(f"📢 [{self.profile.name}] Опубликовано: {title[:50]}...")
             return True
         except Exception as e:
@@ -157,6 +178,10 @@ class NewsProcessor:
             elif source_type == 'telegram':
                 channel_name = url.replace('https://t.me/', '').replace('@', '')
                 parser = TelegramChannelParser(channel_name, self.profile)
+                news_items = await parser.fetch()
+            elif source_type == 'telegram_dm':
+                channel_name = url.replace('https://t.me/', '').replace('@', '')
+                parser = TelegramDMParser(channel_name, self.profile)
                 news_items = await parser.fetch()
             else:
                 continue
@@ -222,10 +247,11 @@ class NewsProcessor:
                             item['title'],
                             full_content,
                             item.get('link'),
-                            item.get('image_url'),
+                            None if self._is_local_temp_image(item.get('image_url')) else item.get('image_url'),
                             is_rejected=True,
                             rejection_reason=reason,
                         )
+                        await self._cleanup_temp_image(None, item.get('image_url'))
 
                 # Пауза между пачками
                 await asyncio.sleep(3)

@@ -295,7 +295,7 @@ def render_sources_tab(bot_id: int | None) -> None:
         st.markdown("Добавить источник")
         name = st.text_input("Название")
         url = st.text_input("URL или Telegram-ссылка")
-        source_type = st.selectbox("Тип", ["rss", "telegram"])
+        source_type = st.selectbox("Тип", ["rss", "telegram", "telegram_dm"])
         submitted = st.form_submit_button("Добавить источник")
         if submitted:
             if not name.strip() or not url.strip():
@@ -320,8 +320,8 @@ def render_sources_tab(bot_id: int | None) -> None:
                 edited_url = st.text_input("URL", value=source["url"], key=f"url_{source['id']}")
                 edited_type = st.selectbox(
                     "Тип",
-                    ["rss", "telegram"],
-                    index=0 if source["source_type"] == "rss" else 1,
+                    ["rss", "telegram", "telegram_dm"],
+                    index=["rss", "telegram", "telegram_dm"].index(source["source_type"]) if source["source_type"] in ["rss", "telegram", "telegram_dm"] else 0,
                     key=f"type_{source['id']}",
                 )
                 is_active = st.checkbox(

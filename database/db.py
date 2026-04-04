@@ -295,6 +295,11 @@ class Database:
             )
             await db.commit()
 
+    async def update_news_image_url(self, news_id: int, image_url: str | None):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("UPDATE news SET image_url = ? WHERE id = ?", (image_url, news_id))
+            await db.commit()
+
     async def get_published_post(self, bot_id: int, message_id: int) -> dict | None:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
